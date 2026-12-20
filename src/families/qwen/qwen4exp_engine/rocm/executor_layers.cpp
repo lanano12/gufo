@@ -195,6 +195,32 @@ bool Executor::Dense(const DeviceTensor& w, const float* x, float* out,
   if (&w == &model_->output() && !model_->output_q6k().empty())
     return HeadQ6K(x, out, n_tokens, error_msg);
   if (w.type == GgmlType::kQ4_K) {
+    // A Q4_K trunk projection: the dense kernel over groups of up to kVecBatch
+    // rows, at every pass width. Wide passes are correct but slow this way; they
+    // want a matrix route.
+    if (&w != &model_->draft_output() && w.cols % 256 == 0) {
+      for (std::uint32_t t = 0; t < n_tokens; t += kVecBatch) {
+        const std::uint32_t n = std::min<std::uint32_t>(kVecBatch, n_tokens - t);
+        // Quantize() leaves a matrix-width pass to the tiled route; these
+        // groups always take the vector kernel, so quantize them here.
+        void* slot = s_.x_q8[q8_slot_];
+        q8_slot_ ^= 1u;
+        if (qwen4exp_mmq_quantize_q8_1(x + std::size_t{t} * w.cols, slot,
+                                       static_cast<int>(n),
+                                       static_cast<int>(w.cols), stream_) != 0) {
+          AssignError(error_msg, "activation quantization failed");
+          return false;
+        }
+        if (qwen4exp_mmq_q4_K_dense_vec_preq(
+                w.data, slot, out + std::size_t{t} * w.rows,
+                static_cast<int>(w.rows), static_cast<int>(n),
+                static_cast<int>(w.cols), stream_) != 0) {
+          AssignError(error_msg, "Q4_K projection failed");
+          return false;
+        }
+      }
+      return true;
+    }
     // The draft head (DeviceModel::SetDraftVocab): use the dense Q4_K decode
     // kernel at decode widths.
     if (n_tokens <= kVecBatch && w.cols % 256 == 0) {
